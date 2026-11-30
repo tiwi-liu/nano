@@ -6,6 +6,7 @@ import (
 
 	"github.com/lonng/nano/pkg/errcode"
 	"github.com/lonng/nano/registry"
+	"github.com/lonng/nano/session"
 )
 
 type fakeDiscoveryRegistry struct {
@@ -122,5 +123,34 @@ func TestCallToRejectsServiceNotExposedByTargetInstance(t *testing.T) {
 	callErr, ok := err.(*InternalCallError)
 	if !ok || callErr.Code != errcode.CodeServiceNotFound {
 		t.Fatalf("CallTo() error = %v, want service-not-found", err)
+	}
+}
+
+func TestRemoteOwnerRouteOverridesStickyPlacementWithNoActiveMembers(t *testing.T) {
+	node := &Node{Options: Options{
+		MemberAddr: "self:1",
+		RemoteOwnerResolver: func(service string, _ *session.Session) (string, error) {
+			if service != "TableService" {
+				t.Fatalf("resolver service = %s", service)
+			}
+			return "table-a", nil
+		},
+	}}
+	node.cluster = newCluster(node)
+	node.handler = NewHandler(node, nil)
+	member := registry.Member{ID: "table-a", ServiceAddr: "table-a:1", Services: []string{"TableService"}, Status: registry.MemberStatusDraining}
+	node.applyRegistryMembers([]registry.Member{member})
+	client := session.New(nil)
+	client.Router().Bind("TableService", "old:1")
+
+	addr, code := node.handler.remoteAddress("TableService", client)
+	if code != errcode.CodeOk || addr != member.ServiceAddr {
+		t.Fatalf("draining owner: address=%q code=%v", addr, code)
+	}
+	member.Status = registry.MemberStatusRetired
+	node.applyRegistryEvent(registry.Event{Type: registry.EventPut, Member: member})
+	addr, code = node.handler.remoteAddress("TableService", client)
+	if code != errcode.CodeServiceNotFound || addr != "" {
+		t.Fatalf("retired owner: address=%q code=%v", addr, code)
 	}
 }

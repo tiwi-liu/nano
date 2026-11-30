@@ -66,6 +66,8 @@ type Options struct {
 	TSLKey                  string
 	UnregisterCallback      func(Member)
 	RemoteServiceRoute      CustomerRemoteServiceRoute
+	RemoteOwnerResolver     RemoteOwnerResolver
+	InternalRoute           func(string) bool
 	RequestTimeout          time.Duration
 	RPCTimeout              time.Duration
 	WriteTimeout            time.Duration

@@ -24,7 +24,7 @@ type Runtime struct {
 	memberID, role string
 	lease          Lease
 	observer       Observer
-	status         atomic.Value
+	observed       atomic.Pointer[Member]
 	listenersMu    sync.RWMutex
 	listeners      []func(MemberStatus)
 	cancel         context.CancelFunc
@@ -50,12 +50,16 @@ func StartRuntime(ctx context.Context, backend Registry, options RuntimeOptions)
 	return r, nil
 }
 func (r *Runtime) Status() MemberStatus {
-	status, _ := r.status.Load().(MemberStatus)
-	if status == "" {
-		return MemberStatusRetired
-	}
-	return status
+	return r.StatusRevision().Status
 }
+
+func (r *Runtime) StatusRevision() Member {
+	if member := r.observed.Load(); member != nil {
+		return *member
+	}
+	return Member{Status: MemberStatusRetired}
+}
+
 func (r *Runtime) AllowNewTraffic() bool { return IsRoutable(r.Status()) }
 func (r *Runtime) AddStatusListener(listener func(MemberStatus)) {
 	if r == nil || listener == nil {
@@ -67,8 +71,22 @@ func (r *Runtime) AddStatusListener(listener func(MemberStatus)) {
 	listener(r.Status())
 }
 func (r *Runtime) MarkRetired(ctx context.Context) error {
+	if r == nil {
+		return ErrInvalidMember
+	}
+	return r.MarkRetiredAt(ctx, r.StatusRevision().Revision)
+}
+
+func (r *Runtime) MarkRetiredAt(ctx context.Context, revision int64) error {
 	if r == nil || r.registry == nil || r.memberID == "" {
 		return ErrInvalidMember
+	}
+	member := r.StatusRevision()
+	if member.Status != MemberStatusDraining || member.Revision != revision {
+		return ErrStatusChanged
+	}
+	if conditional, ok := r.registry.(ConditionalStatusRegistry); ok {
+		return conditional.CompareStatus(ctx, r.memberID, revision, MemberStatusDraining, MemberStatusRetired)
 	}
 	return r.registry.UpdateStatus(ctx, r.memberID, MemberStatusRetired)
 }
@@ -148,7 +166,7 @@ func (r *Runtime) watchAttempt(parent context.Context) {
 func (r *Runtime) applySnapshot(members []Member) {
 	for _, m := range members {
 		if m.ID == r.memberID {
-			r.setStatus(m.Status)
+			r.setObserved(m.Status, m.Revision)
 			return
 		}
 	}
@@ -161,17 +179,20 @@ func (r *Runtime) applyEvent(event Event) {
 	if event.Type == EventDelete {
 		r.setStatus(MemberStatusRetired)
 	} else {
-		r.setStatus(event.Member.Status)
+		r.setObserved(event.Member.Status, event.Member.Revision)
 	}
 }
 func (r *Runtime) setStatus(status MemberStatus) {
+	r.setObserved(status, 0)
+}
+func (r *Runtime) setObserved(status MemberStatus, revision int64) {
 	if !ValidStatus(status) {
 		status = MemberStatusRetired
 	}
-	if current, _ := r.status.Load().(MemberStatus); current == status {
+	previous := r.observed.Swap(&Member{Status: status, Revision: revision})
+	if previous != nil && previous.Status == status {
 		return
 	}
-	r.status.Store(status)
 	if r.observer != nil {
 		r.observer.RegistryStatusChanged(r.memberID, r.role, status)
 	}

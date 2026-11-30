@@ -65,6 +65,9 @@ type rpcHandler func(session *session.Session, msg *message.Message, noCopy bool
 // CustomerRemoteServiceRoute customer remote service route
 type CustomerRemoteServiceRoute func(service string, session *session.Session, members []*clusterpb.MemberInfo) *clusterpb.MemberInfo
 
+// RemoteOwnerResolver returns the registry member ID of an existing resource.
+type RemoteOwnerResolver func(service string, session *session.Session) (string, error)
+
 func cache() {
 	hrdata := map[string]interface{}{
 		"code": 200,
@@ -606,7 +609,61 @@ func (h *LocalHandler) findMembers(service string) []*clusterpb.MemberInfo {
 	return result
 }
 
+func (h *LocalHandler) remoteAddress(service string, client *session.Session) (string, errcode.Code) {
+	if resolve := h.currentNode.Options.RemoteOwnerResolver; resolve != nil {
+		owner, err := resolve(service, client)
+		if err != nil {
+			return "", errcode.CodeServiceUnavailable
+		}
+		if owner != "" {
+			member, found := h.findAddressableInstance(owner)
+			if found && registryMemberHasService(member, service) {
+				return member.ServiceAddr, errcode.CodeOk
+			}
+			return "", errcode.CodeServiceNotFound
+		}
+	}
+
+	members := h.findMembers(service)
+	if len(members) == 0 {
+		return "", errcode.CodeServiceNotFound
+	}
+	if addr, found := client.Router().Find(service); found {
+		for _, member := range members {
+			if member.ServiceAddr == addr {
+				return addr, errcode.CodeOk
+			}
+		}
+		client.Router().Delete(service)
+	}
+
+	var member *clusterpb.MemberInfo
+	if route := h.currentNode.Options.RemoteServiceRoute; route != nil {
+		member = route(service, client, members)
+	} else {
+		member = members[rand.Intn(len(members))]
+	}
+	if member == nil {
+		return "", errcode.CodeServiceUnavailable
+	}
+	client.Router().Bind(service, member.ServiceAddr)
+	return member.ServiceAddr, errcode.CodeOk
+}
+
+func (h *LocalHandler) allowClientRoute(client *session.Session, msg *message.Message) bool {
+	if h.currentNode == nil || h.currentNode.InternalRoute == nil || !h.currentNode.InternalRoute(msg.Route) {
+		return true
+	}
+	if msg.Type == message.Request {
+		_ = client.NetworkEntity().SendResponse(msg.ID, errcode.CodePermissionDenied, nil)
+	}
+	return false
+}
+
 func (h *LocalHandler) remoteProcess(session *session.Session, msg *message.Message, noCopy bool) {
+	if !h.allowClientRoute(session, msg) {
+		return
+	}
 	index := strings.LastIndex(msg.Route, ".")
 	if index < 0 {
 		log.Println(fmt.Sprintf("nano/handler: invalid route %s", msg.Route))
@@ -617,42 +674,12 @@ func (h *LocalHandler) remoteProcess(session *session.Session, msg *message.Mess
 	}
 
 	service := msg.Route[:index]
-	members := h.findMembers(service)
-	if len(members) == 0 {
+	remoteAddr, code := h.remoteAddress(service, session)
+	if code != errcode.CodeOk {
 		if msg.Type == message.Request {
-			session.NetworkEntity().SendResponse(msg.ID, errcode.CodeServiceNotFound, nil)
+			session.NetworkEntity().SendResponse(msg.ID, code, nil)
 		}
-		log.Println(fmt.Sprintf("nano/handler: %s not found(forgot registered?)", msg.Route))
 		return
-	}
-
-	// Select a remote service address
-	// 1. if exist customer remote service route ,use it, otherwise use default strategy
-	// 2. Use the service address directly if the router contains binding item
-	// 3. Select a remote service address randomly and bind to router
-	var remoteAddr string
-	if h.currentNode.Options.RemoteServiceRoute != nil {
-		if addr, found := session.Router().Find(service); found {
-			remoteAddr = addr
-		} else {
-			member := h.currentNode.Options.RemoteServiceRoute(service, session, members)
-			if member == nil {
-				log.Println(fmt.Sprintf("customize remoteServiceRoute handler: %s is not found", msg.Route))
-				if msg.Type == message.Request {
-					session.NetworkEntity().SendResponse(msg.ID, errcode.CodeServiceUnavailable, nil)
-				}
-				return
-			}
-			remoteAddr = member.ServiceAddr
-			session.Router().Bind(service, remoteAddr)
-		}
-	} else {
-		if addr, found := session.Router().Find(service); found {
-			remoteAddr = addr
-		} else {
-			remoteAddr = members[rand.Intn(len(members))].ServiceAddr
-			session.Router().Bind(service, remoteAddr)
-		}
 	}
 	pool, err := h.currentNode.rpcClient.getConnPool(remoteAddr)
 	if err != nil {
@@ -742,6 +769,9 @@ func (h *LocalHandler) handleWS(conn *websocket.Conn) {
 }
 
 func (h *LocalHandler) localProcess(parent context.Context, handler *component.Handler, mid uint64, session *session.Session, msg *message.Message) {
+	if !h.allowClientRoute(session, msg) {
+		return
+	}
 	if pipe := h.pipeline; pipe != nil {
 		err := pipe.Inbound().Process(session, msg)
 		if err != nil {

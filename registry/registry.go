@@ -10,6 +10,7 @@ import (
 var (
 	ErrInvalidMember  = errors.New("invalid registry member")
 	ErrMemberNotFound = errors.New("registry member not found")
+	ErrStatusChanged  = errors.New("registry member status or revision changed")
 )
 
 type MemberStatus string
@@ -28,15 +29,16 @@ const (
 )
 
 type Member struct {
-	ID          string            `json:"id"`
-	Label       string            `json:"label"`
-	ServiceAddr string            `json:"serviceAddr"`
-	ClientAddr  string            `json:"clientAddr,omitempty"`
-	Services    []string          `json:"services"`
-	Status      MemberStatus      `json:"status"`
-	Revision    int64             `json:"revision,omitempty"`
-	UpdatedAt   time.Time         `json:"updatedAt"`
-	Metadata    map[string]string `json:"metadata,omitempty"`
+	ID            string            `json:"id"`
+	Label         string            `json:"label"`
+	ServiceAddr   string            `json:"serviceAddr"`
+	ClientAddr    string            `json:"clientAddr,omitempty"`
+	Services      []string          `json:"services"`
+	Status        MemberStatus      `json:"status"`
+	Revision      int64             `json:"revision,omitempty"`
+	InstanceLease int64             `json:"-"`
+	UpdatedAt     time.Time         `json:"updatedAt"`
+	Metadata      map[string]string `json:"metadata,omitempty"`
 }
 type Event struct {
 	Type   EventType
@@ -53,6 +55,11 @@ type Registry interface {
 	Unregister(context.Context, string) error
 	List(context.Context) ([]Member, error)
 	Watch(context.Context, int64) (<-chan Event, <-chan error)
+}
+
+// ConditionalStatusRegistry commits a transition for one observed revision.
+type ConditionalStatusRegistry interface {
+	CompareStatus(context.Context, string, int64, MemberStatus, MemberStatus) error
 }
 
 func NormalizeMember(member Member) (Member, error) {

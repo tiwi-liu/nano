@@ -33,6 +33,21 @@ func WithCustomerRemoteServiceRoute(route cluster.CustomerRemoteServiceRoute) Op
 	}
 }
 
+// WithInternalRoute marks RPCs reserved for authenticated service calls.
+func WithInternalRoute(internal func(string) bool) Option {
+	return func(opt *cluster.Options) {
+		opt.InternalRoute = internal
+	}
+}
+
+// WithRemoteOwnerResolver routes existing resources to their exact owner before
+// selecting from active instances. The owner's member may be draining.
+func WithRemoteOwnerResolver(resolve cluster.RemoteOwnerResolver) Option {
+	return func(opt *cluster.Options) {
+		opt.RemoteOwnerResolver = resolve
+	}
+}
+
 // WithAdvertiseAddr sets the advertise address option, it will be the listen address in
 // master node and an advertise address which cluster member to connect
 func WithAdvertiseAddr(addr string, retryInterval ...time.Duration) Option {
